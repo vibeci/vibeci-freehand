@@ -68,6 +68,16 @@ pr_gate() {
         fi
         bad="merging into $BRANCH failed (conflict); merge origin/$BRANCH into it"
     fi
+    # CI failures are often transient (network, runners): re-run them once per commit first.
+    if [ -n "$bad" ] && [ "$(cat "$STATE/$name.rerun" 2>/dev/null)" != "$sha" ]; then
+        local run_ids rid
+        run_ids="$(jq -r '[.check_runs[] | select(.status == "completed" and (.conclusion | IN("success","skipped","neutral") | not)) | .details_url | capture("/runs/(?<r>[0-9]+)/").r] | unique | .[]' <<<"$runs" 2>/dev/null || true)"
+        if [ -n "$run_ids" ]; then
+            for rid in $run_ids; do gh_api POST "/repos/$REPO/actions/runs/$rid/rerun-failed-jobs" >/dev/null || true; done
+            echo "$sha" > "$STATE/$name.rerun"
+            log "$name: PR #$PR_NUMBER failed CI ($bad); re-running the failed jobs once"; return 1
+        fi
+    fi
     # CI failed: the next agent resumes from the PR branch, told what failed.
     git -C "$staging" fetch -q "$FORK_URL" "+refs/heads/vibeci/update:refs/heads/vibeci/wip"
     # The agent has no GitHub credentials, so hand it the failed jobs' log tails.
@@ -78,6 +88,7 @@ pr_gate() {
     done
     NOTES="${NOTES:+$NOTES }PR #$PR_NUMBER ($sha, now origin/vibeci/wip) is blocked: $bad. Fix it; the PR updates when you push."
     log "$name: PR #$PR_NUMBER blocked ($bad); resuming"
+    resume=1
     return 0
 }
 
@@ -114,7 +125,7 @@ _run_fork() { # fork.env -> 0 ok/noop, 1 failed
     local cfg="$1" name dir staging mirror before after status out rc
     name="$(basename "$cfg" .env)"
     # Locals keep one fork's config from leaking into the next.
-    local CI_LOGS="" GOAL="" GOAL_INTERVAL="" audit="" FORK_URL="" UPSTREAM_URL="" BRANCH="" UPSTREAM_REF="" CHECK="" SKIP_IF="" NOTES="" PROMOTE="" REPO="" PR_NUMBER="" GH_TOKEN="" MODEL="" TIMEOUT=""
+    local CI_LOGS="" resume="" GOAL="" GOAL_INTERVAL="" audit="" FORK_URL="" UPSTREAM_URL="" BRANCH="" UPSTREAM_REF="" CHECK="" SKIP_IF="" NOTES="" PROMOTE="" REPO="" PR_NUMBER="" GH_TOKEN="" MODEL="" TIMEOUT=""
     local GIT_NAME="${VIBECI_GIT_NAME:-VibeCI}" GIT_EMAIL="${VIBECI_GIT_EMAIL:-vibeci@localhost}"
     # shellcheck disable=SC1090
     source "$cfg"
@@ -149,9 +160,11 @@ _run_fork() { # fork.env -> 0 ok/noop, 1 failed
     # A goal audit runs a full pass every GOAL_INTERVAL days (or with --force)
     # even when upstream is unchanged, so drift from the fork's purpose is caught.
     local stamp="$STATE/$name.audited"
-    if [ -n "${VIBECI_FORCE:-}" ] || { [ -n "$GOAL" ] && [ -z "$(find "$stamp" -mtime -"${GOAL_INTERVAL:-7}" 2>/dev/null)" ]; }; then
+    if [ -n "$resume" ]; then audit=1
+    elif [ -n "${VIBECI_FORCE:-}" ] || { [ -n "$GOAL" ] && [ -z "$(find "$stamp" -mtime -"${GOAL_INTERVAL:-7}" 2>/dev/null)" ]; }; then
         audit=1; log "$name: goal audit pass"
     fi
+    [ -z "$resume" ] || audit=1
     if [ -z "$audit" ] && [ -n "$SKIP_IF" ] && (CHECK="$SKIP_IF" in_container check "$dir" "$staging") >/dev/null 2>&1; then
         log "$name: NOOP (SKIP_IF passed)"; return 0
     fi

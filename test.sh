@@ -86,6 +86,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if "/check-runs" in self.path: return self.send({"check_runs": rd("checks", [])})
         self.send({}, 404)
     def do_POST(self):
+        if "/rerun-failed-jobs" in self.path:
+            open(os.path.join(D, "rerun"), "w").write(self.path); return self.send({}, 201)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         json.dump({"number": 7, "head": {"sha": "x"}, "title": body["title"]}, open(os.path.join(D, "pr"), "w")); self.send({"number": 7}, 201)
     def do_PUT(self):
@@ -106,7 +108,10 @@ stub 'git merge -q --no-edit upstream/main && git push -q origin main && echo "V
 echo '[{"name":"build","status":"in_progress","conclusion":null}]' > "$T/api/checks"
 stub 'echo "VIBECI: FAILED should be waiting"; exit 1'
 "$V2/vibeci" once "$T/fork.env" || fail "waiting pass failed"; [ ! -f "$T/api/merged" ] || fail "merged before checks"; ok "pending PR checks: the pass waits"
-echo '[{"name":"build","status":"completed","conclusion":"failure"}]' > "$T/api/checks"
+echo '[{"name":"build","status":"completed","conclusion":"failure","details_url":"https://github.com/o/fork/actions/runs/42/job/1"}]' > "$T/api/checks"
+stub 'echo "VIBECI: FAILED should be re-running CI"; exit 1'
+"$V2/vibeci" once "$T/fork.env" || fail "rerun pass failed"; [ -f "$T/api/rerun" ] || fail "failed CI not re-run"; ok "failed PR checks: re-run once before involving the agent"
+printf "SKIP_IF=true\n" >> "$T/fork.env"
 stub 'git merge -q --ff-only origin/vibeci/wip && echo 6 > a && git commit -qam fix && git push -q origin main && echo "VIBECI: PUSHED $VIBECI_NOTES"'
 VIBECI_CONTAINER_CMD="export VIBECI_NOTES=\"\$VIBECI_NOTES\"; $VIBECI_CONTAINER_CMD" "$V2/vibeci" once "$T/fork.env" || fail "CI-failure resume failed"
 [ "$(git -C "$T/fork.git" show vibeci/update:a)" = 6 ] || fail "PR not updated after CI failure"; ok "failed PR checks: agent resumes from the PR branch"
