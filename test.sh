@@ -55,6 +55,7 @@ echo 999999 > "$VIBECI_HOME/fork.lock/pid"; stub 'echo "VIBECI: NOOP"'
 mkdir "$VIBECI_HOME/fork.lock"; "$V2/vibeci" once "$T/fork.env" && [ ! -e "$VIBECI_HOME/fork.lock" ] || fail "pidless lock not cleared"
 ok "stale lock from a dead run is cleared"
 
+(cd "$T/u" && git tag v9 && git push -q origin v9); git -C "$T/fork.git" tag v9 "$(prod)"
 upstream_commit 4
 stub 'git merge -q --no-edit upstream/main; echo "VIBECI: FAILED pretend blocker"'
 "$V2/vibeci" once "$T/fork.env" && fail "failed pass reported success"

@@ -13,6 +13,8 @@ latest and push to prod*. This file defines those words.
   example an `upstream.env` with tags plus a `patches/` series), latest means
   the newest stable release the fork's own docs say it tracks. Respect
   documented pins, holds and major-version caps.
+- **Upstream tags** are at `upstream/tags/<name>` (for example
+  `git checkout upstream/tags/v1.2.3`), separate from the fork's own tags.
 - **Checks**: the command in `$VIBECI_CHECK`. The pre-push hook (and the host,
   again, before promotion) runs it in a *shallow single-commit clone* of the
   pushed commit, the way CI checks it out. So reproduce failures the same way

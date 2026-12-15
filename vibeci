@@ -155,7 +155,10 @@ _run_fork() { # fork.env -> 0 ok/noop, 1 failed
     git -C "$mirror" fetch -q --tags "$UPSTREAM_URL" "+refs/heads/${UPSTREAM_REF#upstream/}:refs/heads/${UPSTREAM_REF#upstream/}"
     echo "$mirror/objects" >> "$dir/.git/objects/info/alternates"
     git -C "$dir" remote set-url upstream "$mirror"
-    git -C "$dir" fetch -q --tags upstream
+    # Upstream tags live under upstream/tags/ so they never clash with the fork's own release tags.
+    git -C "$dir" config remote.upstream.tagOpt --no-tags
+    git -C "$dir" config --add remote.upstream.fetch '+refs/tags/*:refs/remotes/upstream/tags/*'
+    git -C "$dir" fetch -q upstream
     if [ -z "$SKIP_IF" ] && git -C "$dir" merge-base --is-ancestor "$UPSTREAM_REF" HEAD 2>/dev/null; then
         log "$name: NOOP (prod already contains $UPSTREAM_REF)"; return 0
     fi
