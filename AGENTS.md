@@ -64,9 +64,10 @@ and why.
 
 ## Resuming
 
-If `origin/vibeci/wip` exists, it is the previous pass's unfinished work on
-top of prod. Its summary is in that commit's message. Start from it unless it
-is wrong, and finish what blocked it.
+If `origin/vibeci/wip` exists, it is the previous pass's unfinished work.
+Its summary is in that commit's message. Start from it unless it is wrong,
+and finish what blocked it. If prod has moved since, merge prod into it: what
+you push must descend from prod.
 
 ## If you cannot finish
 

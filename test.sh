@@ -84,7 +84,9 @@ class H(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         json.dump({"number": 7, "head": {"sha": "x"}, "title": body["title"]}, open(os.path.join(D, "pr"), "w")); self.send({"number": 7}, 201)
     def do_PUT(self):
-        self.rfile.read(int(self.headers["Content-Length"])); open(os.path.join(D, "merged"), "w").write(self.path); os.remove(os.path.join(D, "pr")); self.send({"merged": True})
+        self.rfile.read(int(self.headers["Content-Length"]))
+        if os.path.exists(os.path.join(D, "conflict")): return self.send({"message": "conflict"}, 409 if "/merge" in self.path else 422)
+        open(os.path.join(D, "merged"), "w").write(self.path); os.remove(os.path.join(D, "pr")); self.send({"merged": True})
 s = http.server.HTTPServer(("127.0.0.1", 0), H); open(os.path.join(D, "port"), "w").write(str(s.server_port)); s.serve_forever()
 PY
 python3 "$T/api.py" "$T/api" & api=$!; trap 'kill $api 2>/dev/null; rm -rf "$T"' EXIT
@@ -104,6 +106,10 @@ stub 'git merge -q --ff-only origin/vibeci/wip && echo 6 > a && git commit -qam 
 VIBECI_CONTAINER_CMD="export VIBECI_NOTES=\"\$VIBECI_NOTES\"; $VIBECI_CONTAINER_CMD" "$V2/vibeci" once "$T/fork.env" || fail "CI-failure resume failed"
 [ "$(git -C "$T/fork.git" show vibeci/update:a)" = 6 ] || fail "PR not updated after CI failure"; ok "failed PR checks: agent resumes from the PR branch"
 echo '[{"name":"build","status":"completed","conclusion":"success"}]' > "$T/api/checks"
+touch "$T/api/conflict"; stub 'git merge -q --ff-only origin/vibeci/wip && echo 7 > a && git commit -qam resolve && git push -q origin main && echo "VIBECI: PUSHED"'
+"$V2/vibeci" once "$T/fork.env" || fail "conflict resume failed"
+[ "$(git -C "$T/fork.git" show vibeci/update:a)" = 7 ] || fail "PR not updated after merge conflict"; ok "unmergeable green PR: agent resumes to resolve it"
+rm "$T/api/conflict"
 "$V2/vibeci" once "$T/fork.env" || fail "merge pass failed"; [ -f "$T/api/merged" ] || fail "green PR not merged"; ok "green PR checks: the runner merges"
 
 echo "all $pass passed"

@@ -59,16 +59,18 @@ pr_gate() {
     fi
     if [ -z "$bad" ]; then
         if gh_api PUT "/repos/$REPO/pulls/$PR_NUMBER/merge" "{\"merge_method\":\"merge\",\"sha\":\"$sha\"}" >/dev/null; then
-            log "$name: MERGED PR #$PR_NUMBER ($sha)"
-        else
-            log "$name: PR #$PR_NUMBER is green but merging failed"
+            log "$name: MERGED PR #$PR_NUMBER ($sha)"; return 1
         fi
-        return 1
+        # Usually the branch is behind $BRANCH; let GitHub update it and re-run CI.
+        if gh_api PUT "/repos/$REPO/pulls/$PR_NUMBER/update-branch" "{\"expected_head_sha\":\"$sha\"}" >/dev/null; then
+            log "$name: PR #$PR_NUMBER was behind $BRANCH; updated it"; return 1
+        fi
+        bad="merging into $BRANCH failed (conflict); merge origin/$BRANCH into it"
     fi
     # CI failed: the next agent resumes from the PR branch, told what failed.
     git -C "$staging" fetch -q "$FORK_URL" "+refs/heads/vibeci/update:refs/heads/vibeci/wip"
-    NOTES="${NOTES:+$NOTES }CI failed on PR #$PR_NUMBER ($sha, origin/vibeci/wip): $bad. Fix it; the PR updates when you push."
-    log "$name: PR #$PR_NUMBER failed CI ($bad); resuming"
+    NOTES="${NOTES:+$NOTES }PR #$PR_NUMBER ($sha, now origin/vibeci/wip) is blocked: $bad. Fix it; the PR updates when you push."
+    log "$name: PR #$PR_NUMBER blocked ($bad); resuming"
     return 0
 }
 
@@ -128,10 +130,6 @@ _run_fork() { # fork.env -> 0 ok/noop, 1 failed
     if [ "$PROMOTE" = pr ]; then pr_gate || return 0; fi
 
     rm -rf "$dir"
-    if git -C "$staging" rev-parse -q --verify refs/heads/vibeci/wip >/dev/null \
-        && ! git -C "$staging" merge-base --is-ancestor "$before" refs/heads/vibeci/wip; then
-        git -C "$staging" update-ref -d refs/heads/vibeci/wip
-    fi
     git clone -q -b "$BRANCH" "$staging" "$dir"
     git -C "$dir" remote set-url origin /staging.git
     git -C "$dir" remote add upstream "$UPSTREAM_URL"
