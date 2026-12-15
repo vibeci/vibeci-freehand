@@ -22,12 +22,19 @@ latest and push to prod*. This file defines those words.
   tests that need full history skip there, as they do in CI. If unset, use
   what the fork's README/CONTRIBUTING/CI says.
 
+- **Goal**: `$VIBECI_GOAL`, when set, is the fork's purpose. It is part of
+  "latest": prod is up to date only when it tracks upstream *and* meets the
+  goal on that upstream. New upstream code can break the goal (for example a
+  new licence gate or upsell), so check it on every integration. When prod
+  does not meet the goal, meeting it is in scope even if upstream is unchanged.
+  Then `NOOP` means "already up to date and meets the goal".
+
 ## Procedure
 
 1. `git fetch --all --tags --prune`. Start clean: `git status` must be empty,
    and the local branch must equal `origin/<branch>`. If it isn't, reset the
    local branch to `origin/<branch>`, because prod is the source of truth.
-2. If prod already contains latest, stop and report `NOOP`.
+2. If prod already contains latest and meets the goal, stop and report `NOOP`.
 3. Review the incoming upstream commits for blatant malice before using them:
    credential exfiltration, obfuscated payloads, new network calls in build
    or install scripts, CI changes that leak secrets. If you find any, do not

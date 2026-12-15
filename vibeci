@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # vibeci-freehand: keep forks at upstream latest by running Freehand on a loop.
 #
-# Usage: vibeci once  [fork.env...]   one maintenance pass per fork
+# Usage: vibeci once  [--force] [fork.env...]   one maintenance pass per fork
+#                                  (--force: run the agent even if nothing changed)
 #        vibeci loop  [fork.env...]   forever, every $VIBECI_INTERVAL seconds
 #        vibeci build                 build the agent image
 # Without fork files, every $VIBECI_ETC/forks/*.env is used.
@@ -91,7 +92,7 @@ in_container() { # mode dir staging [args...]
         --security-opt no-new-privileges --pids-limit 4096
         --memory "${VIBECI_MEMORY:-16g}" --cpus "${VIBECI_CPUS:-16}"
         -v "$dir:/work:Z" -w /work -v "$STATE/upstream:$STATE/upstream:ro"
-        -e VIBECI_BRANCH="$BRANCH" -e VIBECI_UPSTREAM_REF="$UPSTREAM_REF" -e VIBECI_CHECK="$CHECK" -e VIBECI_NOTES="$NOTES"
+        -e VIBECI_BRANCH="$BRANCH" -e VIBECI_UPSTREAM_REF="$UPSTREAM_REF" -e VIBECI_CHECK="$CHECK" -e VIBECI_NOTES="$NOTES" -e VIBECI_GOAL="$GOAL"
         -e GIT_AUTHOR_NAME="$GIT_NAME" -e GIT_AUTHOR_EMAIL="$GIT_EMAIL"
         -e GIT_COMMITTER_NAME="$GIT_NAME" -e GIT_COMMITTER_EMAIL="$GIT_EMAIL")
     if [ "$mode" = agent ]; then
@@ -113,7 +114,7 @@ _run_fork() { # fork.env -> 0 ok/noop, 1 failed
     local cfg="$1" name dir staging mirror before after status out rc
     name="$(basename "$cfg" .env)"
     # Locals keep one fork's config from leaking into the next.
-    local CI_LOGS="" FORK_URL="" UPSTREAM_URL="" BRANCH="" UPSTREAM_REF="" CHECK="" SKIP_IF="" NOTES="" PROMOTE="" REPO="" PR_NUMBER="" GH_TOKEN="" MODEL="" TIMEOUT=""
+    local CI_LOGS="" GOAL="" GOAL_INTERVAL="" audit="" FORK_URL="" UPSTREAM_URL="" BRANCH="" UPSTREAM_REF="" CHECK="" SKIP_IF="" NOTES="" PROMOTE="" REPO="" PR_NUMBER="" GH_TOKEN="" MODEL="" TIMEOUT=""
     local GIT_NAME="${VIBECI_GIT_NAME:-VibeCI}" GIT_EMAIL="${VIBECI_GIT_EMAIL:-vibeci@localhost}"
     # shellcheck disable=SC1090
     source "$cfg"
@@ -145,7 +146,13 @@ _run_fork() { # fork.env -> 0 ok/noop, 1 failed
         NOTES="$NOTES Failed job log tails are in .vibeci/ci/."
     fi
 
-    if [ -n "$SKIP_IF" ] && (CHECK="$SKIP_IF" in_container check "$dir" "$staging") >/dev/null 2>&1; then
+    # A goal audit runs a full pass every GOAL_INTERVAL days (or with --force)
+    # even when upstream is unchanged, so drift from the fork's purpose is caught.
+    local stamp="$STATE/$name.audited"
+    if [ -n "${VIBECI_FORCE:-}" ] || { [ -n "$GOAL" ] && [ -z "$(find "$stamp" -mtime -"${GOAL_INTERVAL:-7}" 2>/dev/null)" ]; }; then
+        audit=1; log "$name: goal audit pass"
+    fi
+    if [ -z "$audit" ] && [ -n "$SKIP_IF" ] && (CHECK="$SKIP_IF" in_container check "$dir" "$staging") >/dev/null 2>&1; then
         log "$name: NOOP (SKIP_IF passed)"; return 0
     fi
     # Upstream lives in a persistent mirror fetched incrementally; checkouts
@@ -159,7 +166,7 @@ _run_fork() { # fork.env -> 0 ok/noop, 1 failed
     git -C "$dir" config remote.upstream.tagOpt --no-tags
     git -C "$dir" config --add remote.upstream.fetch '+refs/tags/*:refs/remotes/upstream/tags/*'
     git -C "$dir" fetch -q upstream
-    if [ -z "$SKIP_IF" ] && git -C "$dir" merge-base --is-ancestor "$UPSTREAM_REF" HEAD 2>/dev/null; then
+    if [ -z "$audit" ] && [ -z "$SKIP_IF" ] && git -C "$dir" merge-base --is-ancestor "$UPSTREAM_REF" HEAD 2>/dev/null; then
         log "$name: NOOP (prod already contains $UPSTREAM_REF)"; return 0
     fi
 
@@ -170,6 +177,7 @@ _run_fork() { # fork.env -> 0 ok/noop, 1 failed
     rc=$?
     set -e
     status="$(grep -Eo 'VIBECI: (PUSHED|NOOP|BLOCKED|FAILED).*' "$out" | tail -n 1 || true)"
+    if [ -n "$audit" ] && [ "$rc" = 0 ] && [[ "$status" == *PUSHED* || "$status" == *NOOP* ]]; then touch "$stamp"; fi
     after="$(git -C "$staging" rev-parse "refs/heads/$BRANCH")"
     # Keep unfinished work for the next pass: the agent's HEAD becomes vibeci/wip.
     local head; head="$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)"
@@ -266,7 +274,8 @@ mkdir -p "$STATE/work" "$STATE/staging" "$STATE/upstream" "$STATE/logs"
 if [ "$#" -eq 0 ] && [ "$cmd" != build ]; then set -- "$ETC"/forks/*.env; fi
 case "$cmd" in
     build) build ;;
-    once) warn_expiry; fail=0; for f in "$@"; do run_fork "$f" || fail=1; done; exit "$fail" ;;
+    once) if [ "${1:-}" = --force ]; then export VIBECI_FORCE=1; shift; [ "$#" -gt 0 ] || set -- "$ETC"/forks/*.env; fi
+          warn_expiry; fail=0; for f in "$@"; do run_fork "$f" || fail=1; done; exit "$fail" ;;
     # Re-exec after each cycle so updated code and config take effect unattended.
     loop) warn_expiry; for f in "$@"; do run_fork "$f" || true; done; sleep "$INTERVAL"; exec "$0" loop ;;
     *) sed -n '4,8p' "$0" >&2; exit 2 ;;

@@ -50,7 +50,10 @@ audit.
    checkout. If a previous pass left unfinished work, it is offered as
    `origin/vibeci/wip`.
 2. Skip the agent when there is nothing to do: prod already contains
-   `UPSTREAM_REF`, or `SKIP_IF` passes. An idle fork costs no model calls.
+   `UPSTREAM_REF`, or `SKIP_IF` passes. An idle fork costs no model calls,
+   except for a goal audit every `GOAL_INTERVAL` days, which runs a full pass
+   even when upstream is unchanged so drift from `GOAL` is caught.
+   `vibeci once --force` runs one now.
 3. Fetch upstream incrementally into a persistent mirror. The checkout
    borrows the mirror's objects, and the agent's `upstream` remote points at
    it.
@@ -128,6 +131,8 @@ PROMOTE=push                    # or pr, for branches that require a PR
 SKIP_IF='...'                   # optional; exits 0 when there is nothing to do (runs in the agent image)
 CHECK='make test'               # the gate; strongly recommended
 NOTES='...'                     # optional fork-specific instructions ($VIBECI_NOTES)
+GOAL='...'                      # optional fork purpose, checked on every pass ($VIBECI_GOAL)
+GOAL_INTERVAL=7                 # with GOAL: run a full audit pass at least every N days
 MODEL=...                       # optional per-fork model
 TIMEOUT=7200                    # seconds per container run
 ```

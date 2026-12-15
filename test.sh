@@ -29,6 +29,10 @@ upstream_commit() { (cd "$T/u" && echo "$1" > a && git commit -qam "$1" && git p
 stub 'echo "VIBECI: FAILED stub should not run"; exit 1'
 "$V2/vibeci" once "$T/fork.env" || fail "noop run failed"; ok "no upstream change -> NOOP without invoking the agent"
 
+stub 'echo "VIBECI: NOOP goal holds"'
+"$V2/vibeci" once --force "$T/fork.env" || fail "forced pass failed"
+grep -q "fork: goal audit pass" "$VIBECI_HOME/vibeci.log" || fail "--force did not run the agent"; ok "--force runs an audit pass even when nothing changed"
+
 upstream_commit 2
 stub 'git merge -q --no-edit upstream/main && git push -q origin main && echo "VIBECI: PUSHED"'
 "$V2/vibeci" once "$T/fork.env" || fail "merge run failed"
