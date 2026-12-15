@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# vibeci-freehand: keep forks at upstream latest by running Freehand on a loop.
+#
+# Usage: vibeci once  [fork.env...]   one maintenance pass per fork
+#        vibeci loop  [fork.env...]   forever, every $VIBECI_INTERVAL seconds
+#        vibeci build                 build the agent image
+# Without fork files, every $VIBECI_ETC/forks/*.env is used.
+#
+# The agent runs in a throwaway container that sees only the fork checkout and
+# a staging repository; it has no GitHub credentials. The host
+# re-runs the checks on what the agent staged and fast-forwards prod itself.
+set -euo pipefail
+
+V2="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ETC="${VIBECI_ETC:-/etc/vibeci}"
+# shellcheck disable=SC1091
+[ -f "$ETC/vibeci.env" ] && source "$ETC/vibeci.env"
+STATE="${VIBECI_HOME:-/var/lib/vibeci}"
+INTERVAL="${VIBECI_INTERVAL:-3600}"
+ENGINE="${VIBECI_ENGINE:-podman}"
+AGENT_IMAGE="${VIBECI_AGENT_IMAGE:-localhost/vibeci-agent:latest}"
+NETWORK="${VIBECI_NETWORK:-vibeci}"
+PROVIDER="${VIBECI_PROVIDER:-openai-chat}"
+API_BASE="${VIBECI_API_BASE:-}"
+DEFAULT_MODEL="${VIBECI_MODEL:-}"
+TASK='update this to latest and push to prod'
+
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$STATE/vibeci.log" >&2; }
+
+# Credentials for github.com, minted per pass on the host only. Passed through
+# git's environment config, never argv, so the token stays out of `ps`.
+github_auth() {
+    [ -n "${GH_APP_ID:-}" ] || return 0
+    local token
+    token="$("$V2/bin/github-app-token" "$GH_APP_ID" "$GH_INSTALLATION_ID" "$GH_APP_KEY")"
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+    GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')"
+    export GIT_CONFIG_VALUE_0
+    GH_TOKEN="$token"
+}
+
+gh_api() { # METHOD PATH [json-body] -> response body
+    curl -fsS -X "$1" -H "Authorization: Bearer ${GH_TOKEN:-}" -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: 2022-11-28" ${3:+-d "$3"} "${VIBECI_GITHUB_API:-https://api.github.com}$2"
+}
+
+# PROMOTE=pr: prod is reached through a pull request, for branches whose rules
+# require one. Returns 0 to go on with an agent pass, 1 to end this pass.
+pr_gate() {
+    local pr sha runs bad pending
+    pr="$(gh_api GET "/repos/$REPO/pulls?state=open&head=${REPO%%/*}:vibeci/update" | jq -c '.[0] // empty')"
+    [ -n "$pr" ] || return 0
+    sha="$(jq -r .head.sha <<<"$pr")"; PR_NUMBER="$(jq -r .number <<<"$pr")"
+    runs="$(gh_api GET "/repos/$REPO/commits/$sha/check-runs?per_page=100")"
+    pending="$(jq '[.check_runs[] | select(.status != "completed")] | length' <<<"$runs")"
+    bad="$(jq -r '[.check_runs[] | select(.status == "completed" and (.conclusion | IN("success","skipped","neutral") | not)) | .name] | join(", ")' <<<"$runs")"
+    if [ "$pending" != 0 ] || [ "$(jq '.check_runs | length' <<<"$runs")" = 0 ]; then
+        log "$name: PR #$PR_NUMBER waiting for checks"; return 1
+    fi
+    if [ -z "$bad" ]; then
+        if gh_api PUT "/repos/$REPO/pulls/$PR_NUMBER/merge" "{\"merge_method\":\"merge\",\"sha\":\"$sha\"}" >/dev/null; then
+            log "$name: MERGED PR #$PR_NUMBER ($sha)"
+        else
+            log "$name: PR #$PR_NUMBER is green but merging failed"
+        fi
+        return 1
+    fi
+    # CI failed: the next agent resumes from the PR branch, told what failed.
+    git -C "$staging" fetch -q "$FORK_URL" "+refs/heads/vibeci/update:refs/heads/vibeci/wip"
+    NOTES="${NOTES:+$NOTES }CI failed on PR #$PR_NUMBER ($sha, origin/vibeci/wip): $bad. Fix it; the PR updates when you push."
+    log "$name: PR #$PR_NUMBER failed CI ($bad); resuming"
+    return 0
+}
+
+# Run the agent (or, with "check", the fork's checks) in a fresh container.
+in_container() { # mode dir staging [args...]
+    local mode="$1" dir="$2" staging="$3"; shift 3
+    if [ -n "${VIBECI_CONTAINER_CMD:-}" ]; then # test seam
+        (unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; cd "$dir" && VIBECI_MODE="$mode" STAGING="$staging" bash -c "$VIBECI_CONTAINER_CMD" vibeci "$@")
+        return
+    fi
+    local args=(run --rm -i --init --network "$NETWORK"
+        --security-opt no-new-privileges --pids-limit 4096
+        --memory "${VIBECI_MEMORY:-16g}" --cpus "${VIBECI_CPUS:-16}"
+        -v "$dir:/work:Z" -w /work -v "$STATE/upstream:$STATE/upstream:ro"
+        -e VIBECI_BRANCH="$BRANCH" -e VIBECI_UPSTREAM_REF="$UPSTREAM_REF" -e VIBECI_CHECK="$CHECK" -e VIBECI_NOTES="$NOTES"
+        -e GIT_AUTHOR_NAME="$GIT_NAME" -e GIT_AUTHOR_EMAIL="$GIT_EMAIL"
+        -e GIT_COMMITTER_NAME="$GIT_NAME" -e GIT_COMMITTER_EMAIL="$GIT_EMAIL")
+    if [ "$mode" = agent ]; then
+        # The key, if any, is passed by name so its value never appears in argv.
+        # With a key-injecting gateway on $NETWORK, leave VIBECI_API_KEY_FILE unset.
+        local VIBECI_API_KEY=unused
+        [ -z "${VIBECI_API_KEY_FILE:-}" ] || VIBECI_API_KEY="$(cat "$VIBECI_API_KEY_FILE")"
+        export VIBECI_API_KEY
+        args+=(-v "$staging:/staging.git:Z" -e VIBECI_API_KEY
+            "$AGENT_IMAGE" --provider "$PROVIDER" ${API_BASE:+--api-base "$API_BASE"}
+            --api-key-env VIBECI_API_KEY ${MODEL:+--model "$MODEL"} -p -)
+    else
+        args+=(--entrypoint bash "$AGENT_IMAGE" -c "$CHECK")
+    fi
+    timeout "$TIMEOUT" "$ENGINE" "${args[@]}"
+}
+
+_run_fork() { # fork.env -> 0 ok/noop, 1 failed
+    local cfg="$1" name dir staging mirror before after status out rc
+    name="$(basename "$cfg" .env)"
+    # Locals keep one fork's config from leaking into the next.
+    local FORK_URL="" UPSTREAM_URL="" BRANCH="" UPSTREAM_REF="" CHECK="" SKIP_IF="" NOTES="" PROMOTE="" REPO="" PR_NUMBER="" GH_TOKEN="" MODEL="" TIMEOUT=""
+    local GIT_NAME="${VIBECI_GIT_NAME:-VibeCI}" GIT_EMAIL="${VIBECI_GIT_EMAIL:-vibeci@localhost}"
+    # shellcheck disable=SC1090
+    source "$cfg"
+    [ -n "$FORK_URL" ] && [ -n "$UPSTREAM_URL" ] || { log "$name: FORK_URL and UPSTREAM_URL are required"; return 1; }
+    BRANCH="${BRANCH:-main}"; UPSTREAM_REF="${UPSTREAM_REF:-upstream/$BRANCH}"
+    TIMEOUT="${TIMEOUT:-7200}"; MODEL="${MODEL:-$DEFAULT_MODEL}"; PROMOTE="${PROMOTE:-push}"
+    [ -n "$REPO" ] || REPO="$(sed -E 's#^(https://|git@)github\.com[/:]##; s#\.git$##' <<<"$FORK_URL")"
+    dir="$STATE/work/$name"; staging="$STATE/staging/$name.git"; mirror="$STATE/upstream/$name.git"
+    github_auth
+
+    # Prod, as GitHub has it now.
+    before="$(git ls-remote "$FORK_URL" "refs/heads/$BRANCH" | cut -f1)"
+    [[ "$before" =~ ^[0-9a-f]{40}$ ]] || { log "$name: cannot read $BRANCH from $FORK_URL"; return 1; }
+
+    # Staging starts each pass equal to prod; the agent's "prod" is staging.
+    [ -d "$staging" ] || git init -q --bare "$staging"
+    git -C "$staging" fetch -q --prune --tags "$FORK_URL" "+refs/heads/$BRANCH:refs/heads/$BRANCH"
+    git -C "$staging" config receive.denyNonFastForwards true
+    git -C "$staging" config receive.denyDeletes true
+    if [ "$PROMOTE" = pr ]; then pr_gate || return 0; fi
+
+    rm -rf "$dir"
+    if git -C "$staging" rev-parse -q --verify refs/heads/vibeci/wip >/dev/null \
+        && ! git -C "$staging" merge-base --is-ancestor "$before" refs/heads/vibeci/wip; then
+        git -C "$staging" update-ref -d refs/heads/vibeci/wip
+    fi
+    git clone -q -b "$BRANCH" "$staging" "$dir"
+    git -C "$dir" remote set-url origin /staging.git
+    git -C "$dir" remote add upstream "$UPSTREAM_URL"
+    if [ -n "${VIBECI_CONTAINER_CMD:-}" ]; then git -C "$dir" remote set-url origin "$staging"; fi
+
+    if [ -n "$SKIP_IF" ] && (CHECK="$SKIP_IF" in_container check "$dir" "$staging") >/dev/null 2>&1; then
+        log "$name: NOOP (SKIP_IF passed)"; return 0
+    fi
+    # Upstream lives in a persistent mirror fetched incrementally; checkouts
+    # borrow its objects (mounted read-only at the same path in the container).
+    log "$name: fetching upstream"
+    [ -d "$mirror" ] || git init -q --bare "$mirror"
+    git -C "$mirror" fetch -q --tags "$UPSTREAM_URL" "+refs/heads/${UPSTREAM_REF#upstream/}:refs/heads/${UPSTREAM_REF#upstream/}"
+    echo "$mirror/objects" >> "$dir/.git/objects/info/alternates"
+    git -C "$dir" remote set-url upstream "$mirror"
+    git -C "$dir" fetch -q --tags upstream
+    if [ -z "$SKIP_IF" ] && git -C "$dir" merge-base --is-ancestor "$UPSTREAM_REF" HEAD 2>/dev/null; then
+        log "$name: NOOP (prod already contains $UPSTREAM_REF)"; return 0
+    fi
+
+    out="$STATE/logs/$name-$(date -u +%Y%m%dT%H%M%SZ).log"
+    log "$name: running agent (${MODEL:-default model}, log: $out)"
+    set +e
+    { printf '%s\n\n' "$TASK"; cat "$V2/AGENTS.md"; } | in_container agent "$dir" "$staging" >"$out" 2>"$out.activity"
+    rc=$?
+    set -e
+    status="$(grep -Eo 'VIBECI: (PUSHED|NOOP|BLOCKED|FAILED).*' "$out" | tail -n 1 || true)"
+    after="$(git -C "$staging" rev-parse "refs/heads/$BRANCH")"
+    # Keep unfinished work for the next pass: the agent's HEAD becomes vibeci/wip.
+    local head; head="$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)"
+    if [ "$before" = "$after" ] && [ -n "$head" ] && [ "$head" != "$before" ] \
+        && git -C "$dir" merge-base --is-ancestor "$before" "$head" 2>/dev/null; then
+        git -C "$dir" push -q --no-verify "$staging" "+$head:refs/heads/vibeci/wip" && log "$name: saved unfinished work as vibeci/wip ($head)"
+    fi
+
+    # Audit what the agent staged; its own report is not trusted.
+    if [ "$before" = "$after" ]; then
+        if [[ "$status" == *PUSHED* ]]; then log "$name: agent reported PUSHED but staged nothing"; return 1; fi
+        log "$name: exit=$rc ${status:-VIBECI: (no status line)}, prod unchanged"
+        [ "$rc" = 0 ] && [[ "$status" != *FAILED* ]]; return
+    fi
+    if ! git -C "$staging" merge-base --is-ancestor "$before" "$after"; then
+        log "$name: ALERT staged $after does not descend from prod $before"; return 1
+    fi
+    if [ -z "$SKIP_IF" ] && [[ "$status" != *BLOCKED* ]] \
+        && ! git -C "$dir" merge-base --is-ancestor "$UPSTREAM_REF" "$after"; then
+        log "$name: staged $after still lacks $UPSTREAM_REF (${status:-no status line})"; return 1
+    fi
+    if [ -n "$CHECK" ]; then
+        # Shallow single-commit tree, as CI checks it out.
+        rm -rf "$dir"; git init -q "$dir"
+        git -C "$dir" fetch -q --depth 1 "file://$staging" "$after"; git -C "$dir" checkout -q --detach FETCH_HEAD
+        if ! in_container check "$dir" "$staging" >"$out.audit" 2>&1; then
+            log "$name: checks fail on staged $after, not promoting (see $out.audit)"; return 1
+        fi
+    fi
+
+    if [ "$PROMOTE" = pr ]; then
+        git -C "$staging" push -q "$FORK_URL" "+$after:refs/heads/vibeci/update" \
+            || { log "$name: pushing vibeci/update failed"; return 1; }
+        if [ -z "$PR_NUMBER" ]; then
+            PR_NUMBER="$(gh_api POST "/repos/$REPO/pulls" "$(jq -n --arg b "$BRANCH" --arg t "VibeCI: update to latest upstream" \
+                --arg body "$(grep -v '^VIBECI:' "$out" | head -c 60000)" '{title:$t, head:"vibeci/update", base:$b, body:$body}')" | jq -r .number)"
+        fi
+        git -C "$staging" update-ref -d refs/heads/vibeci/wip 2>/dev/null || true
+        log "$name: PROPOSED $before..$after as PR #$PR_NUMBER (${status:-no status line})"
+        return 0
+    fi
+    # Promote. A plain push is fast-forward only, and GitHub rejects it if prod moved meanwhile.
+    if ! git -C "$staging" push -q "$FORK_URL" "$after:refs/heads/$BRANCH"; then
+        git -C "$staging" update-ref refs/heads/vibeci/wip "$after"
+        log "$name: promoting $after failed; kept as vibeci/wip"; return 1
+    fi
+    git -C "$staging" push -q "$FORK_URL" --tags 2>/dev/null || true
+    git -C "$staging" update-ref -d refs/heads/vibeci/wip 2>/dev/null || true
+    log "$name: PROMOTED $before..$after (${status:-no status line})"
+}
+
+run_fork() { # one run per fork at a time, even across processes
+    local lock rc=0
+    lock="$STATE/$(basename "$1" .env).lock"
+    if ! mkdir "$lock" 2>/dev/null; then
+        # A lock whose owner died (crash, restart) must not stall the fork forever.
+        local owner; owner="$(cat "$lock/pid" 2>/dev/null || true)"
+        if [[ "$owner" =~ ^[0-9]+$ ]] && [ "$owner" -gt 1 ] && kill -0 "$owner" 2>/dev/null; then
+            log "$(basename "$1" .env): previous run still active ($lock)"; return 0
+        fi
+        log "$(basename "$1" .env): clearing stale lock"; rm -rf "$lock"; mkdir "$lock"
+    fi
+    echo $$ > "$lock/pid"
+    # A subshell outside any `||` keeps `set -e` in force for each step.
+    set +e; ( _run_fork "$1" ); rc=$?; set -e
+    rm -rf "$lock"
+    return $((rc != 0))
+}
+
+warn_expiry() { # JWT-style API tokens expire; say so well before the loop goes dark.
+    local tok exp left
+    for tok in ${VIBECI_WATCH_TOKENS:-${VIBECI_API_KEY_FILE:-}}; do
+        [ -r "$tok" ] || continue
+        exp="$(cut -d. -f2 "$tok" | tr '_-' '/+' | base64 -d 2>/dev/null | jq -r '.exp // empty' 2>/dev/null || true)"
+        [ -n "$exp" ] || continue
+        left=$(( (exp - $(date +%s)) / 86400 ))
+        [ "$left" -gt 14 ] || log "WARNING: token $tok expires in $left days; replace it"
+    done
+}
+
+build() { # FREEHAND_SRC (default build/freehand) wins over FREEHAND_SPEC from PyPI
+    local fh="${FREEHAND_SRC:-$V2/build/freehand}" ctx
+    ctx="$(mktemp -d)"; trap 'rm -rf "$ctx"' RETURN
+    cp "$V2/agent/Containerfile" "$V2/agent/pre-push" "$ctx/"
+    mkdir "$ctx/src"
+    if [ -f "$fh/pyproject.toml" ]; then
+        (cd "$fh" && tar -cf - --exclude=.git --exclude=.venv --exclude=__pycache__ --exclude=build --exclude=dist --exclude=desktop .) | tar -xf - -C "$ctx/src"
+    fi
+    "$ENGINE" build --build-arg "FREEHAND_SPEC=${FREEHAND_SPEC:-freehand-ai}" -t "$AGENT_IMAGE" "$ctx"
+}
+
+cmd="${1:-}"; shift || true
+mkdir -p "$STATE/work" "$STATE/staging" "$STATE/upstream" "$STATE/logs"
+if [ "$#" -eq 0 ] && [ "$cmd" != build ]; then set -- "$ETC"/forks/*.env; fi
+case "$cmd" in
+    build) build ;;
+    once) warn_expiry; fail=0; for f in "$@"; do run_fork "$f" || fail=1; done; exit "$fail" ;;
+    # Re-exec after each cycle so updated code and config take effect unattended.
+    loop) warn_expiry; for f in "$@"; do run_fork "$f" || true; done; sleep "$INTERVAL"; exec "$0" loop ;;
+    *) sed -n '4,8p' "$0" >&2; exit 2 ;;
+esac

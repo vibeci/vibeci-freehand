@@ -1,0 +1,11 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -x vibeci test.sh agent/pre-push bin/github-app-token deploy/install.sh
+      - run: ./test.sh

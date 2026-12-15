@@ -1,0 +1,12 @@
+[Unit]
+Description=VibeCI fork maintenance loop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/vibeci/vibeci loop
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

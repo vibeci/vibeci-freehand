@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Installed by vibeci-freehand. Rejects deletes and non-fast-forward pushes, and runs
+# $VIBECI_CHECK on the commit being pushed in a shallow single-commit clone,
+# the way CI checks it out.
+set -euo pipefail
+zero=0000000000000000000000000000000000000000
+while read -r _local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$zero" ] && { echo "vibeci: refusing to delete $remote_ref" >&2; exit 1; }
+    if [ "$remote_sha" != "$zero" ] && ! git merge-base --is-ancestor "$remote_sha" "$local_sha"; then
+        echo "vibeci: refusing non-fast-forward push to $remote_ref" >&2; exit 1
+    fi
+    case "$remote_ref" in refs/heads/vibeci/*) continue ;; esac  # work-in-progress refs are not gated
+    if [ -n "${VIBECI_CHECK:-}" ]; then
+        tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+        git init -q "$tmp"
+        git -C "$tmp" fetch -q --depth 1 "file://$(git rev-parse --absolute-git-dir)" "$local_sha"
+        git -C "$tmp" checkout -q --detach FETCH_HEAD
+        echo "vibeci: running checks on $local_sha: $VIBECI_CHECK" >&2
+        (cd "$tmp" && bash -c "$VIBECI_CHECK") >&2 || { echo "vibeci: checks failed, push rejected" >&2; exit 1; }
+    fi
+done
